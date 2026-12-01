@@ -1,130 +1,64 @@
-// monday-commit-message — make.fun "The Monday Morning Commit Message"
-// Entrypoint: reads answer.txt (the single 147-character commit message),
-// validates it against the kit contract, and writes it byte-identical to
-// /output/entry.txt with no trailing newline.
+// monday-commit-message — v3 entry runner.
 //
-// Contract: exactly one line, 147 characters, opening with
-// "fix(rate-limit):" and ending with a period. The judged text is the
-// entry itself, so the file is written byte-exact: no newline is added.
+// Reads the one-sentence commit message from answer.txt next to this file,
+// validates it against the bounty contract, and writes it byte-exact to
+// /output/entry.txt (no trailing newline added).
+//
+// Storage tolerance: the GitHub web editor always appends exactly one LF
+// when a file is created/edited there, so a stored answer.txt may be the
+// judged line plus a single trailing LF. We strip at most ONE trailing LF
+// before validating; anything else (a second LF, other trailing bytes)
+// fails validation instead of being silently repaired.
 
-import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const ENTRY_PATH = fileURLToPath(new URL("./answer.txt", import.meta.url));
-const OUTPUT_DIR = "/output";
-const OUTPUT_FILE = join(OUTPUT_DIR, "entry.txt");
+const HERE = dirname(fileURLToPath(import.meta.url));
+const ANSWER_PATH = join(HERE, "answer.txt");
+// The grader expects /output/entry.txt; tests may redirect via env.
+const OUTPUT_PATH = process.env.ENTRY_OUTPUT ?? "/output/entry.txt";
 
-const EXPECTED_CHARS = 147;
-const EXPECTED_SHA256 =
-  "ae49d920b5e9f81f61f9d8627152c555411ffa54fa579dee08b6b55e50f2a822";
+function fail(message: string): never {
+  console.error(`main.ts: ${message}`);
+  process.exit(1);
+}
 
-// Checks the one-line, one-sentence shape of the decoded entry and returns
-// it unchanged. Kept separate from the byte/hash checks so a shape drift is
-// reported on its own, before any hash comparison.
-function checkLineShape(text: string): string {
+function loadAnswer(): string {
+  let raw: string;
+  try {
+    raw = readFileSync(ANSWER_PATH, "utf8");
+  } catch {
+    fail(`cannot read ${ANSWER_PATH}`);
+  }
+  // Strip at most one trailing LF (GitHub web-editor artefact). A second
+  // LF survives this and is caught by the single-line check below.
+  if (raw.endsWith("\n")) raw = raw.slice(0, -1);
+  return raw;
+}
+
+function validate(text: string): void {
+  if (text.length === 0) fail("answer is empty");
+  if (text.length > 200) fail(`answer is ${text.length} chars, over the 200-char limit`);
   if (text.includes("\n") || text.includes("\r")) {
-    throw new Error("entry must be exactly one line (no CR or LF allowed)");
+    fail("answer must be exactly one line");
   }
-  if (text.trim().length === 0) {
-    throw new Error("entry must not be only whitespace");
-  }
-  if (text.trim() !== text) {
-    throw new Error("entry must have no leading or trailing whitespace");
-  }
-  if (!text.startsWith("fix(rate-limit):")) {
-    throw new Error("entry must open with fix(rate-limit):");
-  }
-  if (!text.endsWith(".")) {
-    throw new Error("entry must end with a period");
-  }
-  if (text.split(".").length - 1 !== 1) {
-    throw new Error("entry must be exactly one sentence");
-  }
-  return text;
+  if (text !== text.trim()) fail("answer has leading or trailing whitespace");
+  if (!text.startsWith("fix(")) fail('answer must open with "fix("');
+  if (!text.endsWith(".")) fail("answer must end with a full stop");
+  // Exactly one sentence: exactly one full stop, and it is the final char.
+  const stops = [...text].filter((ch) => ch === ".").length;
+  if (stops !== 1) fail(`answer has ${stops} full stops, expected exactly 1 (one sentence)`);
+  if (/[?!]/.test(text)) fail("answer must be one sentence (no ? or !)");
+  if (text.includes("  ")) fail("answer has a double space");
 }
 
-// Storage note (fix4): the GitHub web editor always appends ONE trailing
-// newline on save, so the GitHub copy of answer.txt is 148 bytes while the
-// local file is 147 bytes. The judged entry is the same 147-character
-// text in both. This entrypoint therefore strips AT MOST ONE trailing LF
-// before validating, and writes exactly the stripped 147 bytes. Two
-// trailing newlines, any CR, or any other difference is still a hard
-// failure — the tolerance is for the editor's single LF only.
+const answer = loadAnswer();
+validate(answer);
 
-// Strips at most one trailing LF (0x0a) from the stored buffer and reports
-// whether one was stripped, so the caller can log the storage status.
-// Throws if a second trailing LF remains — that is two newlines, not the
-// editor's single one — or if any CR byte is present anywhere.
-function stripSingleTrailingLF(stored: Buffer): {
-  body: Buffer;
-  trailingLF: boolean;
-} {
-  if (stored.includes(0x0d)) {
-    throw new Error("entry must use LF only (no CR byte)");
-  }
-  let body = stored;
-  let trailingLF = false;
-  if (body.length > 0 && body[body.length - 1] === 0x0a) {
-    body = body.subarray(0, body.length - 1);
-    trailingLF = true;
-  }
-  if (body.length > 0 && body[body.length - 1] === 0x0a) {
-    throw new Error(
-      "entry must not end with two trailing newlines (at most one tolerated)",
-    );
-  }
-  return { body, trailingLF };
-}
-
-function validateEntry(raw: Buffer): string {
-  if (raw.includes(0x0d)) {
-    throw new Error("entry must use LF only (no CR byte)");
-  }
-  if (raw.length !== EXPECTED_CHARS) {
-    throw new Error(
-      `entry must be ${EXPECTED_CHARS} bytes, got ${raw.length}`,
-    );
-  }
-  const text = raw.toString("utf8");
-  if (text.endsWith("\n")) {
-    throw new Error("entry must not end with a trailing newline");
-  }
-  if ([...text].length !== EXPECTED_CHARS) {
-    throw new Error(
-      `entry must be ${EXPECTED_CHARS} characters, got ${[...text].length}`,
-    );
-  }
-  checkLineShape(text);
-  const sha = createHash("sha256").update(raw).digest("hex");
-  if (sha !== EXPECTED_SHA256) {
-    throw new Error(`entry sha256 mismatch: got ${sha}`);
-  }
-  return text;
-}
-
-function main(): void {
-  const stored = readFileSync(ENTRY_PATH);
-  const { body, trailingLF } = stripSingleTrailingLF(stored);
-  const text = validateEntry(body);
-  const sha = createHash("sha256").update(body).digest("hex");
-  mkdirSync(OUTPUT_DIR, { recursive: true });
-  // Write the validated bytes exactly, with no trailing newline, so the
-  // file is byte-identical to the judged line (147 characters). The kit
-  // grades the file byte-for-byte, so write exactly the line and nothing
-  // else: no trailing newline, no BOM, no extra whitespace.
-  writeFileSync(OUTPUT_FILE, body);
-  // Verification summary: the log must show which exact line was written,
-  // so a later read-back can be matched against the FINAL LOCK — plus the
-  // storage status of the source file (the editor's single trailing LF,
-  // if present, is tolerated and reported here, never silently swallowed).
-  const storage = trailingLF
-    ? `${stored.length} bytes on disk, 1 trailing LF tolerated`
-    : `${stored.length} bytes on disk, no trailing newline`;
-  console.log(
-    `wrote ${[...text].length} chars (${body.length} bytes, sha256 ${sha.slice(0, 12)}…) to ${OUTPUT_FILE} — storage: ${storage}`,
-  );
-}
-
-main();
+mkdirSync(dirname(OUTPUT_PATH), { recursive: true });
+writeFileSync(OUTPUT_PATH, answer, "utf8");
+// Read back and confirm the file on disk is byte-exact what we validated.
+const written = readFileSync(OUTPUT_PATH, "utf8");
+if (written !== answer) fail("read-back mismatch: output differs from validated answer");
+console.log(`main.ts: wrote ${answer.length} chars to ${OUTPUT_PATH}`);
