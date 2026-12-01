@@ -1,1 +1,1 @@
-fix(rate-limit): exempt readiness probes from the shared bucket; Monday's first 500 requests made every healthy prod pod fail its own health check.
+fix(nginx): restore the checkout upstream; Monday's GET /checkout returned 200 because prod routed it to /metrics.
