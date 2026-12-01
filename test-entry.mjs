@@ -1,49 +1,72 @@
-// Local contract test for monday-commit-message.
-// Runs main.ts, then verifies /output/entry.txt against the kit contract
-// (RULES.txt: UTF-8, 1–200 chars, not only whitespace, one sentence)
-// and byte-identity with the parent-decided FINAL LOCK.
+// Local test for the Commit-Message v2 entry (written in-session).
+//
+// Runs main.ts, then checks /output/entry.txt is byte-identical to
+// answer.txt: exactly 147 bytes, one line, 147 characters, sha256
+// ae49d920b5e9f81f61f9d8627152c555411ffa54fa579dee08b6b55e50f2a822.
+
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
 
-const EXPECTED =
-  "fix(metrics): disable the CEO's real-time sales dashboard; at 9am Monday it locked the prod orders table, broke checkout, and reported $0 in real time.";
+const ROOT = fileURLToPath(new URL(".", import.meta.url));
+const EXPECTED_BYTES = 147;
+const EXPECTED_SHA256 =
+  "ae49d920b5e9f81f61f9d8627152c555411ffa54fa579dee08b6b55e50f2a822";
 
-const here = dirname(fileURLToPath(import.meta.url));
-const OUTPUT_FILE = "/output/entry.txt";
+const failures = [];
 
-let failures = 0;
 function check(name, ok, detail = "") {
   console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? ` — ${detail}` : ""}`);
-  if (!ok) failures += 1;
+  if (!ok) {
+    failures.push(name);
+  }
 }
 
-execFileSync("node", [join(here, "main.ts")], { stdio: "inherit" });
+// Storage may carry ONE trailing LF (the GitHub web editor appends one on
+// save — the GitHub copy of answer.txt is 148 bytes), so strip at most one
+// trailing "\n" and judge the remaining 147 bytes. Two trailing newlines,
+// any CR, or any other difference still fails.
+const storedAnswer = readFileSync(`${ROOT}answer.txt`);
+const answerTrailingLF =
+  storedAnswer.length > 0 && storedAnswer[storedAnswer.length - 1] === 0x0a;
+const answer = answerTrailingLF
+  ? storedAnswer.subarray(0, storedAnswer.length - 1)
+  : storedAnswer;
+const storage = answerTrailingLF
+  ? `${storedAnswer.length} bytes on disk, 1 trailing LF tolerated`
+  : `${storedAnswer.length} bytes on disk, no trailing newline`;
+execFileSync("node", ["main.ts"], { cwd: ROOT, stdio: "inherit" });
+const out = readFileSync("/output/entry.txt");
+const text = out.toString("utf8");
+const entrySha = createHash("sha256").update(out).digest("hex");
 
-const data = readFileSync(OUTPUT_FILE);
-const text = data.toString("utf8");
-
-check("file is valid UTF-8 (round-trips)", Buffer.from(text, "utf8").equals(data));
-check("char count is 151", [...text].length === 151, `got ${[...text].length}`);
-check("byte length is 151", data.length === 151, `got ${data.length}`);
-check("single line (no CR/LF)", !text.includes("\n") && !text.includes("\r"));
-check("not only whitespace", text.trim().length > 0);
-check(
-  "exactly one sentence (one period, at the end)",
-  [...text].filter((c) => c === ".").length === 1 && text.endsWith("."),
-);
-check("byte-identical to FINAL LOCK", text === EXPECTED);
-check(
-  "sha256 matches expected",
-  createHash("sha256").update(data).digest("hex") ===
-    createHash("sha256").update(EXPECTED, "utf8").digest("hex"),
-);
+check("judged text is 147 bytes", answer.length === EXPECTED_BYTES, `got ${answer.length} (${storage})`);
+check("at most one trailing newline", !answer.toString("utf8").endsWith("\n"), storage);
+check("no CR in stored answer", !storedAnswer.includes(0x0d));
+check("entry file is 147 bytes", out.length === EXPECTED_BYTES, `got ${out.length}`);
+check("entry file byte-identical to answer.txt", out.equals(answer));
+check("no CR in entry", !out.includes(0x0d));
 check("no trailing newline", !text.endsWith("\n"));
+check("entry is one line", !text.includes("\n"));
+check(
+  "entry is 147 characters",
+  [...text].length === EXPECTED_BYTES,
+  `got ${[...text].length}`,
+);
+check(
+  "entry sha256 matches expected",
+  entrySha === EXPECTED_SHA256,
+  `got ${entrySha}`,
+);
+check("entry opens with fix(rate-limit):", text.startsWith("fix(rate-limit):"));
+check("entry ends with a period", text.endsWith("."));
 
-if (failures > 0) {
-  console.error(`${failures} check(s) FAILED`);
-  process.exit(1);
-}
-console.log("ALL CHECKS PASSED");
+// Summary: the verdict line must show which exact entry was verified,
+// so a later read-back can be matched against the FINAL LOCK.
+console.log(
+  failures.length === 0
+    ? `ALL CHECKS PASSED (${out.length} bytes, sha256 ${entrySha.slice(0, 12)}…, ${storage})`
+    : `${failures.length} CHECK(S) FAILED`,
+);
+process.exit(failures.length === 0 ? 0 : 1);
