@@ -1,56 +1,85 @@
 #!/usr/bin/env python3
-"""Validate the v2 commit-message entry: exactly 147 chars, one line, one sentence.
+"""test_entry.py — fresh tests for main.ts (v3).
 
-The judged text is the single 147-character line. Storage may carry ONE
-trailing LF (the GitHub web editor appends one on save — the GitHub copy is
-148 bytes), so the check strips at most one trailing "\\n" and then requires
-the remainder to equal the FINAL LOCK byte-for-byte. Any other newline, any
-CR, or any other difference fails. The PASS line prints the sha256 of the
-judged text so the output itself proves byte-identity.
+Mirrors test-entry.mjs: each case runs a COPY of main.ts in its own temp
+dir with a variant answer.txt.
+  A: 114-byte FINAL LOCK            -> exit 0, output byte-exact
+  B: 114 bytes + 1 trailing LF      -> exit 0, output byte-exact (tolerated)
+  C: 114 bytes + 2 trailing LF      -> exit non-zero (rejected)
+  D: line without trailing full stop -> exit non-zero (rejected)
+  E: the repo's own answer.txt      -> 114 bytes, sha256 matches FINAL LOCK
+
+Usage: python3 test_entry.py   (exit 0 only if every case behaves as above)
 """
+
 import hashlib
+import os
+import shutil
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
-ENTRY = Path(__file__).with_name("answer.txt")
-
-FINAL_LOCK = (
-    "fix(rate-limit): exempt readiness probes from the shared bucket; "
-    "Monday's first 500 requests made every healthy prod pod fail its own "
-    "health check."
+HERE = Path(__file__).resolve().parent
+LOCK = (
+    "fix(nginx): restore the checkout upstream; "
+    "Monday's GET /checkout returned 200 because prod routed it to /metrics."
 )
+LOCK_SHA256 = hashlib.sha256(LOCK.encode("utf-8")).hexdigest()
 
-EXPECTED_SHA256 = (
-    "ae49d920b5e9f81f61f9d8627152c555411ffa54fa579dee08b6b55e50f2a822"
-)
-
-
-def check(path: Path) -> str:
-    raw = path.read_bytes()
-    trailing_lf = raw.endswith(b"\n")
-    body = raw[:-1] if trailing_lf else raw
-    assert b"\r" not in raw, "CR found: file must use LF only"
-    assert b"\n" not in body, "more than one trailing newline or an embedded newline"
-    text = body.decode("utf-8")
-    assert text == FINAL_LOCK, "entry text is not the FINAL LOCK verbatim"
-    assert len(text) == 147, f"expected 147 chars, got {len(text)}"
-    assert hashlib.sha256(body).hexdigest() == EXPECTED_SHA256, "sha256 mismatch"
-    assert text.startswith("fix(rate-limit):"), "must open with fix(rate-limit):"
-    assert text.endswith("."), "must end with a period"
-    assert text.count(".") == 1, "must be exactly one sentence"
-    assert text.strip() == text, "no leading/trailing whitespace"
-    status = "1 trailing LF tolerated" if trailing_lf else "no trailing newline"
-    return (
-        f"PASS: {path.name} is {len(text)} chars, 1 line, 1 sentence "
-        f"({len(raw)} bytes on disk, {status}, "
-        f"sha256 {hashlib.sha256(body).hexdigest()[:12]})"
-    )
+RESULTS = []
 
 
-def main() -> None:
-    target = Path(sys.argv[1]) if len(sys.argv) > 1 else ENTRY
-    print(check(target))
+def check(name, ok, detail=""):
+    RESULTS.append(ok)
+    print(f"{'PASS' if ok else 'FAIL'}  {name}" + (f" — {detail}" if detail else ""))
+
+
+def run_main(answer_bytes):
+    """Run a copy of main.ts in a temp dir; return (exit_code, output_text)."""
+    work = Path(tempfile.mkdtemp(prefix="commit-v3-py-"))
+    try:
+        shutil.copyfile(HERE / "main.ts", work / "main.ts")
+        (work / "answer.txt").write_bytes(answer_bytes)
+        out = work / "entry.txt"
+        env = dict(os.environ, ENTRY_OUTPUT=str(out))
+        proc = subprocess.run(
+            ["node", "main.ts"], cwd=work, env=env,
+            capture_output=True, text=True,
+        )
+        out_text = out.read_text(encoding="utf-8") if out.exists() else None
+        return proc.returncode, out_text
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def main():
+    code, out = run_main(LOCK.encode("utf-8"))
+    check("A: 114-byte FINAL LOCK exits 0 + byte-exact output",
+          code == 0 and out == LOCK, f"status={code}")
+
+    code, out = run_main((LOCK + "\n").encode("utf-8"))
+    check("B: 114 bytes + 1 LF exits 0 + byte-exact output",
+          code == 0 and out == LOCK, f"status={code}")
+
+    code, _ = run_main((LOCK + "\n\n").encode("utf-8"))
+    check("C: 114 bytes + 2 LF exits non-zero", code != 0, f"status={code}")
+
+    bad = "fix(nginx): restore the checkout upstream; Monday's GET /checkout returned 200"
+    code, _ = run_main(bad.encode("utf-8"))
+    check("D: missing final full stop exits non-zero", code != 0, f"status={code}")
+
+    stored = (HERE / "answer.txt").read_bytes()
+    stripped = stored[:-1] if stored.endswith(b"\n") else stored
+    sha = hashlib.sha256(stripped).hexdigest()
+    check("E: repo answer.txt is 114 bytes, sha256 matches FINAL LOCK",
+          len(stored) <= 115 and sha == LOCK_SHA256,
+          f"bytes={len(stored)} sha={sha[:12]}…")
+
+    passed = sum(RESULTS)
+    print(f"\n{passed}/{len(RESULTS)} cases passed")
+    return 0 if passed == len(RESULTS) else 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
